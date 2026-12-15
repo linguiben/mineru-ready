@@ -1,0 +1,25 @@
+# Local environment, models, runtime data, and caches
+.venv/
+.venv-next*
+.mineru-venv
+.mineru-venv.prev
+models/
+runtime/
+cache/
+
+# Working data, logs, and local test artifacts
+input/
+output/
+logs/
+test/
+
+# Machine-specific config (copy from config/config.yaml.example)
+config/config.yaml
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# macOS metadata
+.DS_Store
+todo.md

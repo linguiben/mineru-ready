@@ -1,0 +1,8 @@
+# Copy this file to config/config.yaml and replace base_dir with the absolute path
+# to this repository's models directory on the target machine.
+model:
+  source: local
+  base_dir: /path/to/mineru/models
+  small_backend: torch
+  vlm:
+    engine: llama-cpp

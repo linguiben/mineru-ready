@@ -1,0 +1,259 @@
+#!/bin/bash
+# Safe side-by-side upgrade and rollback script for mineru-ready.
+# Never mutates or renames an existing virtual environment in place.
+set -euo pipefail
+
+script_path="${BASH_SOURCE[0]}"
+while [[ -L "$script_path" ]]; do
+    link_dir="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
+    link_target="$(readlink "$script_path")"
+    if [[ "$link_target" == /* ]]; then
+        script_path="$link_target"
+    else
+        script_path="$link_dir/$link_target"
+    fi
+done
+script_dir="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
+# shellcheck disable=SC1091
+source "$script_dir/_mineru-common.sh"
+
+project_dir="$(mineru_resolve_project_dir "${BASH_SOURCE[0]}")"
+
+usage() {
+    cat <<'EOF'
+用法: ./mineru-upgrade [选项]
+
+以灰度候选环境方式安全升级 MinerU（在固定新路径创建候选虚拟环境，验收通过后切换指针，
+不覆盖、不移动、不重命名旧虚拟环境，支持一键回滚）。
+
+选项:
+  --spec <pip-spec>            目标包版本规格（默认: "mineru>=4.0,<5"）
+  --name <venv-dir-name>       候选虚拟环境固定目录名（默认: .venv-next-<时间戳>）
+  --tier <basic|standard>      升级校验使用的模型档位（默认: standard）
+  --source <modelscope|huggingface|auto>
+                               配合 --update-models 使用的模型源（默认: modelscope）
+  --update-models              校验失败时允许按当前档位补充下载模型（默认不自动下载）
+  --smoke                      切换前在候选环境额外运行端到端冒烟解析
+  --no-switch                  仅构建并验证候选环境，不切换活动环境指针
+  --rollback                   一键回滚到上一次活动的虚拟环境（不删除任何环境）
+  --dry-run                    仅打印升级计划，不执行任何修改
+  -h, --help                   显示帮助信息
+
+示例:
+  ./mineru-upgrade --dry-run
+  ./mineru-upgrade --spec "mineru>=4.0,<5" --smoke
+  ./mineru-upgrade --rollback
+EOF
+}
+
+spec="mineru>=4.0,<5"
+candidate_name=""
+tier="standard"
+model_source="modelscope"
+update_models=0
+run_smoke=0
+no_switch=0
+rollback=0
+dry_run=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --spec)
+            spec="${2:?--spec 需要参数}"
+            shift 2
+            ;;
+        --name)
+            candidate_name="${2:?--name 需要参数}"
+            shift 2
+            ;;
+        --tier)
+            tier="${2:?--tier 需要参数}"
+            shift 2
+            ;;
+        --source)
+            model_source="${2:?--source 需要参数}"
+            shift 2
+            ;;
+        --update-models)
+            update_models=1
+            shift
+            ;;
+        --smoke)
+            run_smoke=1
+            shift
+            ;;
+        --no-switch)
+            no_switch=1
+            shift
+            ;;
+        --rollback)
+            rollback=1
+            shift
+            ;;
+        --dry-run)
+            dry_run=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf '未知参数: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+pointer_file="$project_dir/.mineru-venv"
+prev_pointer_file="$project_dir/.mineru-venv.prev"
+current_venv_name="$(mineru_active_venv_name "$project_dir")"
+current_venv_dir="$(mineru_active_venv_dir "$project_dir")"
+
+if [[ "$rollback" -eq 1 ]]; then
+    if [[ ! -r "$prev_pointer_file" ]]; then
+        printf '错误: 未找到历史环境指针 %s，无法回滚。\n' "$prev_pointer_file" >&2
+        exit 1
+    fi
+    IFS= read -r prev_venv_name < "$prev_pointer_file" || true
+    prev_venv_name="${prev_venv_name#"${prev_venv_name%%[![:space:]]*}"}"
+    prev_venv_name="${prev_venv_name%"${prev_venv_name##*[![:space:]]}"}"
+    if [[ -z "$prev_venv_name" ]]; then
+        printf '错误: %s 为空。\n' "$prev_pointer_file" >&2
+        exit 1
+    fi
+    if [[ "$prev_venv_name" == /* ]]; then
+        prev_venv_dir="$prev_venv_name"
+    else
+        prev_venv_dir="$project_dir/$prev_venv_name"
+    fi
+    if [[ ! -x "$prev_venv_dir/bin/mineru" ]]; then
+        printf '错误: 目标回滚环境不可用：%s\n' "$prev_venv_dir" >&2
+        exit 1
+    fi
+    printf '回滚计划: %s -> %s\n' "$current_venv_name" "$prev_venv_name"
+    if [[ "$dry_run" -eq 1 ]]; then
+        printf '[dry-run] 未执行回滚。\n'
+        exit 0
+    fi
+    if [[ -x "$script_dir/mineru-service" ]]; then
+        "$script_dir/mineru-service" stop all >/dev/null 2>&1 || true
+    fi
+    printf '%s\n' "$current_venv_name" > "$prev_pointer_file"
+    printf '%s\n' "$prev_venv_name" > "$pointer_file"
+    mineru_load_env "$project_dir"
+    printf '已回滚至: %s\n' "$prev_venv_dir"
+    "$prev_venv_dir/bin/mineru" version --json
+    exit 0
+fi
+
+case "$tier" in
+    basic|standard) ;;
+    *)
+        printf '无效的 --tier 值: %s（可选: basic, standard）\n' "$tier" >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v uv >/dev/null 2>&1; then
+    printf '错误: 未找到 uv，请先安装 uv。\n' >&2
+    exit 1
+fi
+
+timestamp="$(date +%Y%m%d-%H%M%S)"
+if [[ -z "$candidate_name" ]]; then
+    candidate_name=".venv-next-$timestamp"
+fi
+if [[ "$candidate_name" == */* || "$candidate_name" == ".." || "$candidate_name" == "." ]]; then
+    printf '错误: --name 必须是项目根目录下的单层目录名（例如 .venv-next-20261216）。\n' >&2
+    exit 2
+fi
+candidate_dir="$project_dir/$candidate_name"
+if [[ -e "$candidate_dir" ]]; then
+    printf '错误: 候选目录已存在：%s（虚拟环境不可覆盖或重命名，请更换 --name）。\n' "$candidate_dir" >&2
+    exit 1
+fi
+
+backup_dir="$project_dir/logs/upgrade-$timestamp"
+
+printf '=== MinerU 灰度升级计划 ===\n'
+printf '  当前活动环境: %s (%s)\n' "$current_venv_name" "$current_venv_dir"
+printf '  候选固定路径: %s (%s)\n' "$candidate_name" "$candidate_dir"
+printf '  目标包规格:   %s\n' "$spec"
+printf '  模型验证档位: %s (update_models=%s)\n' "$tier" "$update_models"
+printf '  冒烟解析:     %s\n' "$run_smoke"
+printf '  验证后切换:   %s\n' "$(( 1 - no_switch ))"
+printf '  配置备份目录: %s\n' "$backup_dir"
+
+if [[ "$dry_run" -eq 1 ]]; then
+    printf '\n[dry-run] 计划确认完毕，未做任何修改。\n'
+    exit 0
+fi
+
+mineru_ensure_runtime_dirs "$project_dir"
+mineru_load_env "$project_dir"
+mineru_require_config "$project_dir"
+mineru_require_local_guard
+
+printf '\n==> 1/6 停止本项目运行中的本地服务\n'
+if [[ -x "$script_dir/mineru-service" ]]; then
+    "$script_dir/mineru-service" stop all || true
+fi
+
+printf '\n==> 2/6 备份配置与依赖锁文件\n'
+mkdir -p "$backup_dir"
+[[ -f "$project_dir/config/config.yaml" ]] && cp "$project_dir/config/config.yaml" "$backup_dir/config.yaml"
+[[ -f "$project_dir/requirements.lock.txt" ]] && cp "$project_dir/requirements.lock.txt" "$backup_dir/requirements.lock.txt"
+printf '%s\n' "$current_venv_name" > "$backup_dir/previous-venv.txt"
+if [[ -x "$current_venv_dir/bin/mineru" ]]; then
+    "$current_venv_dir/bin/mineru" version --json > "$backup_dir/previous-version.json" 2>/dev/null || true
+fi
+printf '备份已保存至: %s\n' "$backup_dir"
+
+printf '\n==> 3/6 创建候选隔离虚拟环境 (%s)\n' "$candidate_name"
+uv venv --python 3.12 "$candidate_dir"
+if ! "$candidate_dir/bin/python" -B -c 'import lzma' >/dev/null 2>&1; then
+    printf '检测到默认 Python 缺少 _lzma，改用 uv 托管 Python 3.12 重建候选环境...\n'
+    uv venv --clear --python-preference only-managed --python 3.12 "$candidate_dir"
+    "$candidate_dir/bin/python" -B -c 'import lzma'
+fi
+
+printf '\n==> 4/6 在候选环境中安装 %s\n' "$spec"
+uv pip install --python "$candidate_dir/bin/python" "$spec"
+
+printf '\n==> 5/6 验收候选环境\n'
+"$candidate_dir/bin/mineru" version --json
+"$candidate_dir/bin/python" -B -c 'import lzma, torch; print("torch:", torch.__version__, "MPS:", torch.backends.mps.is_available())'
+
+if ! "$candidate_dir/bin/mineru-kit" models verify --tier "$tier" --small-backend torch --vlm-engine llama-cpp; then
+    if [[ "$update_models" -eq 1 ]]; then
+        printf '候选环境模型校验未通过，按 --update-models 从 %s 补充下载...\n' "$model_source"
+        "$candidate_dir/bin/mineru-kit" models download --tier "$tier" --source "$model_source" --small-backend torch --vlm-engine llama-cpp
+        "$candidate_dir/bin/mineru-kit" models verify --tier "$tier" --small-backend torch --vlm-engine llama-cpp
+    else
+        printf '错误: 候选环境模型校验未通过，未切换活动环境。可检查版本兼容说明或加 --update-models 重试。\n' >&2
+        exit 1
+    fi
+fi
+
+if [[ "$run_smoke" -eq 1 ]]; then
+    printf '正在候选环境中执行端到端冒烟解析...\n'
+    MINERU_READY_PROJECT_DIR="$project_dir" MINERU_READY_VENV_DIR="$candidate_dir" \
+        "$candidate_dir/bin/python" -B "$project_dir/scripts/smoke_check.py" --tier auto
+fi
+
+printf '\n==> 6/6 切换活动环境与更新锁文件\n'
+if [[ "$no_switch" -eq 1 ]]; then
+    printf '已指定 --no-switch：候选环境 %s 验收通过但尚未切换。\n' "$candidate_name"
+    exit 0
+fi
+
+printf '%s\n' "$current_venv_name" > "$prev_pointer_file"
+printf '%s\n' "$candidate_name" > "$pointer_file"
+uv pip freeze --python "$candidate_dir/bin/python" > "$project_dir/requirements.lock.txt"
+
+printf '\n=== 升级完成 ===\n'
+printf '  当前活动环境: %s\n' "$candidate_dir"
+printf '  旧环境已保留: %s（确认长期稳定后再手动清理；随时可 ./mineru-upgrade --rollback 回滚）\n' "$current_venv_dir"
+printf '  已刷新锁文件: %s/requirements.lock.txt\n' "$project_dir"

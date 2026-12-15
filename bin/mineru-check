@@ -1,0 +1,33 @@
+#!/bin/bash
+# One-click health check and smoke test entrypoint for mineru-ready.
+set -euo pipefail
+
+script_path="${BASH_SOURCE[0]}"
+while [[ -L "$script_path" ]]; do
+    link_dir="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
+    link_target="$(readlink "$script_path")"
+    if [[ "$link_target" == /* ]]; then
+        script_path="$link_target"
+    else
+        script_path="$link_dir/$link_target"
+    fi
+done
+script_dir="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
+# shellcheck disable=SC1091
+source "$script_dir/_mineru-common.sh"
+
+project_dir="$(mineru_resolve_project_dir "${BASH_SOURCE[0]}")"
+mineru_load_env "$project_dir"
+
+venv_dir="$(mineru_active_venv_dir "$project_dir")"
+mineru_require_bin "$venv_dir" "python"
+
+if [[ ! -r "$project_dir/scripts/smoke_check.py" ]]; then
+    printf '%s\n' "缺少检测脚本：$project_dir/scripts/smoke_check.py" >&2
+    exit 1
+fi
+
+export MINERU_READY_PROJECT_DIR="$project_dir"
+export MINERU_READY_VENV_DIR="$venv_dir"
+
+exec "$venv_dir/bin/python" -B "$project_dir/scripts/smoke_check.py" "$@"
