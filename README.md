@@ -37,7 +37,7 @@ Designed around the local-first, structured-JSON contract of the official MinerU
 
 ```bash
 # 1. Clone the repository
-git clone <your-repo-url> mineru-ready
+git clone https://github.com/linguiben/mineru-ready.git mineru-ready
 cd mineru-ready
 
 # 2. (Optional) Read-only pre-flight check
@@ -60,7 +60,7 @@ Skip re-downloading model weights by copying `models/` over `scp` and rebuilding
 
 ```bash
 # 1. Clone on the target machine
-git clone <your-repo-url> mineru-ready
+git clone https://github.com/linguiben/mineru-ready.git mineru-ready
 cd mineru-ready
 
 # 2. Copy model weight directories from the source machine (do NOT copy .venv/ or runtime/)

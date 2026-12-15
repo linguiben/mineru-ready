@@ -37,7 +37,7 @@
 
 ```bash
 # 1. 克隆仓库
-git clone <your-repo-url> mineru-ready
+git clone https://github.com/linguiben/mineru-ready.git mineru-ready
 cd mineru-ready
 
 # 2. （可选）先只读预检
@@ -57,7 +57,7 @@ cd mineru-ready
 
 ```bash
 # 1. 新机器克隆仓库
-git clone <your-repo-url> mineru-ready
+git clone https://github.com/linguiben/mineru-ready.git mineru-ready
 cd mineru-ready
 
 # 2. 从旧机器 scp 复制模型权重目录到新机器的 models/ 下
